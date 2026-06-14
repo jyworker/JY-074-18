@@ -46,6 +46,7 @@ import java.awt.geom.Path2D;
 import java.awt.geom.Point2D;
 import java.awt.geom.Dimension2D;
 import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
 import java.io.Serializable;
 import java.io.IOException;
 import java.io.ObjectInputStream;
@@ -85,6 +86,7 @@ import org.jfree.chart3d.graphics3d.RenderedElement;
 import org.jfree.chart3d.graphics3d.RenderingInfo;
 import org.jfree.chart3d.graphics3d.ViewPoint3D;
 import org.jfree.chart3d.graphics3d.World;
+import org.jfree.chart3d.graphics3d.postprocess.PostProcessingLayer;
 import org.jfree.chart3d.interaction.InteractiveElementType;
 import org.jfree.chart3d.legend.LegendAnchor;
 import org.jfree.chart3d.legend.LegendBuilder;
@@ -249,6 +251,12 @@ public class Chart3D implements Drawable3D, ChartElement,
      * {@code Graphics2D} output.
      */
     private boolean elementHinting;
+
+    /**
+     * The post-processing layer that applies filters to the rendered
+     * 3D scene image.
+     */
+    private PostProcessingLayer postProcessingLayer;
     
     /**
      * Creates a 3D chart for the specified plot using the default chart
@@ -303,6 +311,7 @@ public class Chart3D implements Drawable3D, ChartElement,
         this.renderingHints.put(RenderingHints.KEY_TEXT_ANTIALIASING,
                 RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
         this.elementHinting = false;
+        this.postProcessingLayer = new PostProcessingLayer();
         this.notify = true;
         this.listenerList = new EventListenerList();
         this.style = style;
@@ -769,7 +778,31 @@ public class Chart3D implements Drawable3D, ChartElement,
         this.elementHinting = hinting;
         fireChangeEvent();
     }
-    
+
+    /**
+     * Returns the post-processing layer, which can apply image filters
+     * to the rendered 3D scene. The layer is initialized empty (no filters)
+     * but enabled by default.
+     *
+     * @return The post-processing layer (never {@code null}).
+     */
+    public PostProcessingLayer getPostProcessingLayer() {
+        return this.postProcessingLayer;
+    }
+
+    /**
+     * Sets the post-processing layer and sends a change event to all
+     * registered listeners.
+     *
+     * @param layer  the new post-processing layer
+     *               ({@code null} not permitted).
+     */
+    public void setPostProcessingLayer(PostProcessingLayer layer) {
+        Args.nullNotPermitted(layer, "layer");
+        this.postProcessingLayer = layer;
+        fireChangeEvent();
+    }
+
     /**
      * Returns the chart style.
      * 
@@ -829,17 +862,17 @@ public class Chart3D implements Drawable3D, ChartElement,
         Shape savedClip = g2.getClip();
         g2.clip(bounds);
         g2.addRenderingHints(this.renderingHints);
-        g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND, 
+        g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_ROUND,
                 BasicStroke.JOIN_ROUND, 1f));
         Dimension3D dim3D = this.plot.getDimensions();
         double w = dim3D.getWidth();
         double h = dim3D.getHeight();
         double depth = dim3D.getDepth();
         ChartBox3D chartBox = null;
-        if (this.plot instanceof XYZPlot 
+        if (this.plot instanceof XYZPlot
                 || this.plot instanceof CategoryPlot3D) {
             double[] tickUnits = findAxisTickUnits(g2, w, h, depth);
-            chartBox = new ChartBox3D(w, h, depth, -w / 2, -h / 2, -depth / 2, 
+            chartBox = new ChartBox3D(w, h, depth, -w / 2, -h / 2, -depth / 2,
                     this.chartBoxColor);
             chartBox.setXTicks(fetchXTickData(this.plot, tickUnits[0]));
             chartBox.setYTicks(fetchYTickData(this.plot, tickUnits[1]));
@@ -854,37 +887,58 @@ public class Chart3D implements Drawable3D, ChartElement,
             this.world.clear("chartbox");
             this.world.add("chartbox", chartBox.createObject3D());
         }
-        if (this.background != null) {
-            this.background.fill(g2, bounds);
+
+        boolean usePostProcessing = this.postProcessingLayer.isEnabled()
+                && this.postProcessingLayer.getFilterCount() > 0;
+
+        Graphics2D targetG2 = g2;
+        BufferedImage offscreenImage = null;
+        Graphics2D offscreenG2 = null;
+        int imgX = (int) Math.floor(bounds.getX());
+        int imgY = (int) Math.floor(bounds.getY());
+        int imgWidth = (int) Math.ceil(bounds.getWidth());
+        int imgHeight = (int) Math.ceil(bounds.getHeight());
+
+        if (usePostProcessing) {
+            offscreenImage = new BufferedImage(imgWidth, imgHeight,
+                    BufferedImage.TYPE_INT_ARGB);
+            offscreenG2 = offscreenImage.createGraphics();
+            offscreenG2.addRenderingHints(this.renderingHints);
+            offscreenG2.setStroke(new BasicStroke(1.5f,
+                    BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 1f));
+            offscreenG2.translate(-imgX, -imgY);
+            targetG2 = offscreenG2;
         }
-        AffineTransform saved = g2.getTransform();
-        double dx = bounds.getX() + bounds.getWidth() / 2.0 
+
+        if (this.background != null) {
+            this.background.fill(targetG2, bounds);
+        }
+        AffineTransform saved = targetG2.getTransform();
+        double dx = bounds.getX() + bounds.getWidth() / 2.0
                 + this.translate2D.getDX();
-        double dy = bounds.getY() + bounds.getHeight() / 2.0 
+        double dy = bounds.getY() + bounds.getHeight() / 2.0
                 + this.translate2D.getDY();
-        g2.translate(dx, dy);
+        targetG2.translate(dx, dy);
         Point3D[] eyePts = this.world.calculateEyeCoordinates(this.viewPoint);
-        Point2D[] pts = this.world.calculateProjectedPoints(this.viewPoint, 
+        Point2D[] pts = this.world.calculateProjectedPoints(this.viewPoint,
                 this.projDist);
-        
-        // sort faces by z-order
+
         List<Face> facesInPaintOrder = new ArrayList<>(world.getFaces());
         facesInPaintOrder = this.faceSorter.sort(facesInPaintOrder, eyePts);
         Line2D line = null;
         Stroke stroke = new BasicStroke(1.0f);
         for (Face f : facesInPaintOrder) {
-            // check for the special case where the face is just a line
             if (f.getVertexCount() == 2) {
-                g2.setPaint(f.getColor());
+                targetG2.setPaint(f.getColor());
                 if (line == null) {
                     line = new Line2D.Float();
                 }
                 int v0 = f.getVertexIndex(0);
                 int v1 = f.getVertexIndex(1);
-                line.setLine(pts[v0].getX(), pts[v0].getY(), pts[v1].getX(), 
+                line.setLine(pts[v0].getX(), pts[v0].getY(), pts[v1].getX(),
                         pts[v1].getY());
-                g2.setStroke(stroke);
-                g2.draw(line);
+                targetG2.setStroke(stroke);
+                targetG2.draw(line);
                 continue;
             }
             boolean drawOutline = f.getOutline();
@@ -892,85 +946,89 @@ public class Chart3D implements Drawable3D, ChartElement,
             double inprod = plane[0] * world.getSunX() + plane[1]
                     * world.getSunY() + plane[2] * world.getSunZ();
             double shade = (inprod + 1) / 2.0;
-            if (f instanceof DoubleSidedFace 
+            if (f instanceof DoubleSidedFace
                     || Utils2D.area2(pts[f.getVertexIndex(0)],
                     pts[f.getVertexIndex(1)], pts[f.getVertexIndex(2)]) > 0.0) {
                 Color c = f.getColor();
                 Path2D p = f.createPath(pts);
-                g2.setPaint(new Color((int) (c.getRed() * shade),
+                targetG2.setPaint(new Color((int) (c.getRed() * shade),
                         (int) (c.getGreen() * shade),
                         (int) (c.getBlue() * shade), c.getAlpha()));
                 if (this.elementHinting) {
-                    beginElementGroup(f, g2);
+                    beginElementGroup(f, targetG2);
                 }
-                g2.fill(p);
+                targetG2.fill(p);
                 if (drawOutline) {
-                    g2.draw(p);
+                    targetG2.draw(p);
                 }
                 if (this.elementHinting) {
-                    endElementGroup(f, g2);
+                    endElementGroup(f, targetG2);
                 }
-                
-                if (f instanceof ChartBoxFace 
-                        && (this.plot instanceof CategoryPlot3D 
+
+                if (f instanceof ChartBoxFace
+                        && (this.plot instanceof CategoryPlot3D
                         || this.plot instanceof XYZPlot)) {
-                    Stroke savedStroke = g2.getStroke();
+                    Stroke savedStroke = targetG2.getStroke();
                     ChartBoxFace cbf = (ChartBoxFace) f;
-                    drawGridlines(g2, cbf, pts);
-                    drawMarkers(g2, cbf, pts);
-                    g2.setStroke(savedStroke);
+                    drawGridlines(targetG2, cbf, pts);
+                    drawMarkers(targetG2, cbf, pts);
+                    targetG2.setStroke(savedStroke);
                 }
             } else if (f instanceof LabelFace) {
                 LabelFace lf = (LabelFace) f;
                 Path2D p = lf.createPath(pts);
                 Rectangle2D lb = p.getBounds2D();
-                g2.setFont(lf.getFont());
-                g2.setColor(lf.getBackgroundColor());
+                targetG2.setFont(lf.getFont());
+                targetG2.setColor(lf.getBackgroundColor());
                 Rectangle2D bb = TextUtils.calcAlignedStringBounds(
-                        lf.getLabel(), g2, 
-                        (float) lb.getCenterX(), (float) lb.getCenterY(), 
+                        lf.getLabel(), targetG2,
+                        (float) lb.getCenterX(), (float) lb.getCenterY(),
                         TextAnchor.CENTER);
-                g2.fill(bb);
-                g2.setColor(lf.getTextColor());
-                Rectangle2D r = TextUtils.drawAlignedString(lf.getLabel(), g2, 
-                        (float) lb.getCenterX(), (float) lb.getCenterY(), 
+                targetG2.fill(bb);
+                targetG2.setColor(lf.getTextColor());
+                Rectangle2D r = TextUtils.drawAlignedString(lf.getLabel(),
+                        targetG2,
+                        (float) lb.getCenterX(), (float) lb.getCenterY(),
                         TextAnchor.CENTER);
                 lf.getOwner().setProperty("labelBounds", r);
-            } 
+            }
         }
         RenderingInfo info = new RenderingInfo(facesInPaintOrder, pts, dx, dy);
-        OnDrawHandler onDrawHandler = new OnDrawHandler(info, 
+        OnDrawHandler onDrawHandler = new OnDrawHandler(info,
                 this.elementHinting);
-   
-        // handle labels on pie plots...
+
         if (this.plot instanceof PiePlot3D) {
-            drawPieLabels(g2, w, h, depth, info);
+            drawPieLabels(targetG2, w, h, depth, info);
         }
 
-        // handle axis labelling on non-pie plots...
-        if (this.plot instanceof XYZPlot || this.plot instanceof 
+        if (this.plot instanceof XYZPlot || this.plot instanceof
                 CategoryPlot3D) {
-            drawAxes(g2, chartBox, pts, info);
-        }    
+            drawAxes(targetG2, chartBox, pts, info);
+        }
 
-        g2.setTransform(saved);
-        
-        // generate and draw the legend...
+        targetG2.setTransform(saved);
+
+        if (usePostProcessing) {
+            offscreenG2.dispose();
+            BufferedImage processedImage = this.postProcessingLayer.process(
+                    offscreenImage);
+            g2.drawImage(processedImage, imgX, imgY, null);
+        }
+
         if (this.legendBuilder != null) {
             TableElement legend = this.legendBuilder.createLegend(this.plot,
                     this.legendAnchor, this.legendOrientation, this.style);
             if (legend != null) {
                 Dimension2D legendSize = legend.preferredSize(g2, bounds);
-                Rectangle2D legendArea = calculateDrawArea(legendSize, 
+                Rectangle2D legendArea = calculateDrawArea(legendSize,
                         this.legendAnchor, bounds);
                 legend.draw(g2, legendArea, onDrawHandler);
             }
         }
 
-        // draw the title...
         if (this.title != null) {
             Dimension2D titleSize = this.title.preferredSize(g2, bounds);
-            Rectangle2D titleArea = calculateDrawArea(titleSize, 
+            Rectangle2D titleArea = calculateDrawArea(titleSize,
                     this.titleAnchor, bounds);
             this.title.draw(g2, titleArea, onDrawHandler);
         }
